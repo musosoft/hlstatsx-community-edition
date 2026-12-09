@@ -140,7 +140,8 @@ chmod 0750 "$app/artisan"
 chown -R root:www-data "$app"
 rm -rf -- "$app/storage"
 ln -s "$shared/storage" "$app/storage"
-install -d -o root -g www-data -m 0750 "$shared/storage/framework/cache/data" "$shared/storage/framework/sessions" "$shared/storage/framework/views" "$shared/storage/logs"
+# Laravel writes sessions, cached data, compiled views, and logs as PHP-FPM's www-data user.
+install -d -o www-data -g www-data -m 2770 "$shared/storage/framework/cache/data" "$shared/storage/framework/sessions" "$shared/storage/framework/views" "$shared/storage/logs"
 
 # Validate expected Apache edits before writing any live configuration.
 backup_dir=$(mktemp -d /tmp/hlstatsx-apache.XXXXXX)
