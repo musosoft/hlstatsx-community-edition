@@ -121,6 +121,8 @@ sub new_server {
 	return bless {
 		ba_enabled => 1,
 		jtc_join_reservations => {},
+		jtc_threshold_cached => 2.0,
+		jtc_threshold_checked_at => time(),
 		rcon => "test",
 		rcon_obj => bless({}, "TestRcon"),
 		minplayers => 4,
@@ -279,8 +281,13 @@ is($server->apply_team_balance_config_defaults({ BalanceAnalyzeRounds => "0" })-
 		10 => { uniqueid => "STEAM_0:0:2", userid => 10, is_bot => 0, team => "CT" },
 	};
 	my $policy = $server->get_join_team_policy($joiner);
+	is_deeply($policy, { preferred_team => 2, kd_locked => 1 },
+		"a qualified player is not placed on the losing side when it would break count parity");
+	$server->{srv_players}{10}{team} = "TERRORIST";
+	$policy = $server->get_join_team_policy($joiner);
 	is_deeply($policy, { preferred_team => 3, kd_locked => 1 },
-		"a qualified player is directed to the losing side when the score lead exceeds the ATB limit");
+		"a qualified player is directed to the losing side when count parity is safe");
+	$server->{srv_players}{10}{team} = "CT";
 	$joiner->{total_kills} = 20;
 	$joiner->{lifetime_deaths} = 20;
 	$joiner->{team} = "Unassigned";
@@ -383,8 +390,12 @@ is($server->apply_team_balance_config_defaults({ BalanceAnalyzeRounds => "0" })-
 		5 => { uniqueid => "STEAM_0:0:5", userid => 5, is_bot => 0, team => "Unassigned", total_kills => 40, lifetime_deaths => 10 },
 	};
 	my $policy = $server->get_join_team_policy($server->{srv_players}{5});
+	is_deeply($policy, { preferred_team => 2, kd_locked => 1 },
+		"a high-KD placement does not overfill the trailing side despite its recent-score deficit");
+	$server->{srv_players}{2}{team} = "TERRORIST";
+	$policy = $server->get_join_team_policy($server->{srv_players}{5});
 	is_deeply($policy, { preferred_team => 3, kd_locked => 1 },
-		"a high-KD player follows the losing recent-score window even when map totals disagree and that side has more players");
+		"with safe counts a high-KD placement follows recent scores rather than cumulative map totals");
 }
 {
 	no warnings qw(redefine once);
@@ -852,7 +863,7 @@ sub balance_player {
 	return {
 		name => "player$index",
 		uniqueid => $is_bot ? "BOT:$index" : "STEAM_0:1:$index",
-		skill => 100 - $index,
+		skill => 100,
 		team => $team,
 		map_kills => $kills || 0,
 		map_deaths => 0,
@@ -1137,8 +1148,8 @@ $server->analyze_teams();
 acknowledge_test_swaps($server);
 is(scalar @{$server->{test_switches}}, 2,
 	"at eight players, score balancing performs its planned paired transfer");
-is_deeply([sort { $a <=> $b } @{$server->{test_switches}}], [2, 4],
-	"score balance excludes the strongest winning player and selects the weakest eligible opponent");
+is_deeply([sort { $a <=> $b } @{$server->{test_switches}}], [1, 4],
+	"score balance includes the strongest winning player and selects the weakest eligible opponent");
 like($server->{test_announcements}[-1], qr/^HLstatsX:CE - ATB - \[CT\].+ ⇄ \[T\].+reduce the team score lead\./,
 	"paired score swaps produce one readable HLstatsX-prefixed notice");
 ok(!(grep {
@@ -1253,7 +1264,7 @@ my @pair_request;
 	};
 	$server->analyze_teams(1, 0, 1);
 }
-is_deeply(\@pair_request, [4, 2],
+is_deeply(\@pair_request, [4, 1],
 	"round-end score imbalance is sent as one paired SourceMod request");
 is(scalar @{$server->{test_switches} || []}, 0,
 	"atomic score-pair planning does not optimistically mutate the Perl roster");
@@ -1451,7 +1462,7 @@ $server->{srv_players} = \%balanced_roster;
 	$server->analyze_teams();
 }
 acknowledge_test_swaps($server);
-is_deeply([sort { $a <=> $b } @{$server->{test_switches}}], [2, 5],
+is_deeply([sort { $a <=> $b } @{$server->{test_switches}}], [1, 5],
 	"score balancing excludes protected admins and chooses the next eligible player");
 
 $server = new_server();
@@ -1475,7 +1486,7 @@ $server->{srv_players} = \%balanced_roster;
 	local *HLstats_Server::is_admin = sub { return 1 };
 	local *HLstats_Server::debug_message = sub { push @diagnostics, $_[1] };
 	$server->analyze_teams(1, 0, 1);
-	like($diagnostics[-1], qr/No swap: no pair: admin protection, strongest player protected/,
+	like($diagnostics[-1], qr/No swap: no pair: admin protection/,
 		"admin diagnostic names the exact exclusions that prevented a score pair");
 }
 
@@ -1484,6 +1495,99 @@ $server->{srv_players} = \%balanced_roster;
 	$server = new_server();
 	$server->schedule_team_balance();
 	ok(!$server->{ba_balance_pending}, "log-import mode does not schedule live ATB");
+}
+
+# Lifetime strength must survive a fresh map or an unrepresentative frag lead.
+for my $winning_team ("CT", "TERRORIST") {
+	for my $mode ("pair", "surplus", "skill", "kd") {
+		my $trailing_team = $winning_team eq "CT" ? "TERRORIST" : "CT";
+		my $strong = new_server();
+		$strong->{numplayers} = 8;
+		$strong->{balance_start_rounds} = 7;
+		$strong->{balance_rounds_delay} = 3;
+		$strong->{ba_ct_wins} = $winning_team eq "CT" ? 7 : 0;
+		$strong->{ba_ts_wins} = $winning_team eq "CT" ? 0 : 7;
+		$strong->{swap_command} = "hlx_sm_swap";
+		for my $id (1 .. ($mode eq "surplus" ? 5 : 4)) {
+			$strong->{srv_players}{$id} = balance_player($id, $winning_team, 0, 40);
+		}
+		for my $id (6 .. ($mode eq "surplus" ? 8 : 9)) {
+			$strong->{srv_players}{$id} = balance_player($id, $trailing_team, 0, 0);
+		}
+		my $candidate = $strong->{srv_players}{3};
+		$candidate->{map_kills} = 0;
+		$candidate->{total_kills} = 600;
+		$candidate->{lifetime_deaths} = 100;
+		$candidate->{skill} = 5000;
+		if ($mode eq "skill") {
+			$candidate->{total_kills} = 100; # high skill, below KD threshold
+		} elsif ($mode eq "kd") {
+			$candidate->{skill} = 10; # lifetime KD qualifies independently of points
+		}
+		# Do not send the trailing team's best player back in the exchange.
+		$strong->{srv_players}{6}{total_kills} = 900;
+		$strong->{srv_players}{6}{lifetime_deaths} = 100;
+		$strong->{srv_players}{6}{skill} = 9000;
+		my @pair;
+		{
+			no warnings qw(redefine once);
+			local *HLstats_Server::switch_players_round_end = sub {
+				@pair = @_[1, 2]; return 1;
+			};
+			$strong->analyze_teams(1, 0, 1);
+		}
+		if ($mode eq "surplus") {
+			is_deeply($strong->{test_switches}, [3],
+				"$winning_team surplus gives its high-lifetime-KD candidate to the trailing side");
+		} else {
+			is_deeply([sort { $a <=> $b } @pair], [3, 9],
+				"$winning_team $mode selects lifetime strength over map frags and retains the trailing team's star");
+		}
+	}
+}
+
+{
+	my $replan = new_server();
+	$replan->schedule_team_balance(1000);
+	$replan->{ba_balance_pending} = 0; # first plan already dispatched
+	$replan->{ba_pending_swaps}{"human:STEAM_0:1:1"} = {
+		team => "CT", expires => 1015,
+	};
+	my $member = { uniqueid => "STEAM_0:1:1", is_bot => 0 };
+	$replan->note_balance_roster_change(1001, $member, "CT");
+	ok(!$replan->{ba_balance_pending},
+		"an expected swap acknowledgement does not replan or invalidate its pair");
+	$replan->note_balance_roster_change(1002);
+	ok($replan->{ba_balance_pending}, "external churn reopens a queued plan");
+	is($replan->{ba_balance_due}, 1003, "replan waits for the changed roster to settle");
+	is($replan->{ba_balance_deadline}, 1004, "replan never extends the original round-end deadline");
+	my @analysis;
+	{
+		no warnings qw(redefine once);
+		local *HLstats_Server::bot_fill_roster_is_changing = sub { 0 };
+		local *HLstats_Server::analyze_teams = sub { @analysis = @_[1 .. 4] };
+		$replan->run_pending_team_balance(1003);
+	}
+	is_deeply(\@analysis, [1, 1, 1, 1],
+		"settled roster is reanalyzed with a fresh live snapshot without a second cooldown tick");
+	$replan->{ba_balance_pending} = 0;
+	$replan->note_balance_roster_change(1004);
+	ok(!$replan->{ba_balance_pending}, "late churn cannot reopen the expired window");
+	$replan->{ba_round_active} = 1;
+	$replan->note_balance_roster_change(1003);
+	ok(!$replan->{ba_balance_pending}, "queued swaps cannot be replanned during a live round");
+}
+
+{
+	my $fresh = new_server();
+	$fresh->{ba_last_swap} = 3;
+	$fresh->{ba_pending_swaps}{"human:stale"} = { expires => time() + 15 };
+	no warnings qw(redefine once);
+	local *HLstats_Server::get_live_team_counts = sub { return (4, 4, 0) };
+	$fresh->analyze_teams(1, 1, 1, 1);
+	is_deeply($fresh->{ba_pending_swaps}, {},
+		"a successful live snapshot releases the cancelled queue's pending candidate locks");
+	is($fresh->{ba_last_swap}, 3, "replanning cannot shorten the existing cooldown");
 }
 
 done_testing();

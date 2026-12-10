@@ -324,6 +324,14 @@ public Action Command_JoinTeam(int client, const char[] command, int args)
 	{
 		return Plugin_Continue;
 	}
+	// KD is a restriction on stacking the winning side, not on volunteering
+	// to help its opponent. Check the live roster before bypassing any lock,
+	// including the remembered spectator/reconnect assignment.
+	if (IsSwitchToTrailingTeam(gLockedTeam[client], desired)
+		&& CanSwitchWithoutBreakingParity(client, desired))
+	{
+		return Plugin_Continue;
+	}
 	if (GetClientTeam(client) == CS_TEAM_SPECTATOR && gLockedTeam[client] != 0)
 	{
 		ForcePreferredJoin(client, gLockedTeam[client]);
@@ -334,8 +342,7 @@ public Action Command_JoinTeam(int client, const char[] command, int args)
 	{
 		if (desired == 0 || desired == 5 || desired != gLockedTeam[client])
 		{
-			if (!kdLocked && (CanSwitchWithoutBreakingParity(client, desired)
-				|| IsSwitchToTrailingTeam(gLockedTeam[client], desired)))
+			if (!kdLocked && CanSwitchWithoutBreakingParity(client, desired))
 			{
 				return Plugin_Continue;
 			}

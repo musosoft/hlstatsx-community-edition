@@ -142,6 +142,7 @@ sub new
 	$self->{ba_balance_pending} = 0;
 	$self->{ba_balance_due} = 0;
 	$self->{ba_balance_deadline} = 0;
+	$self->{ba_balance_replan} = 0;
 	$self->{ba_round_active} = 0;
 	$self->{ba_roster_changed_at} = 0;
 	$self->{ba_halftime_rotated} = 0;
@@ -923,6 +924,7 @@ sub reset_team_balance
 	$self->{ba_balance_pending} = 0;
 	$self->{ba_balance_due} = 0;
 	$self->{ba_balance_deadline} = 0;
+	$self->{ba_balance_replan} = 0;
 	$self->{ba_round_active} = 0;
 	$self->{ba_roster_changed_at} = 0;
 	$self->{ba_halftime_rotated} = 0;
@@ -977,6 +979,7 @@ sub schedule_team_balance
 	$self->{ba_round_active} = 0;
 	$now = time() if !defined($now);
 	$self->{ba_balance_pending} = 1;
+	$self->{ba_balance_replan} = 0 if !$already_pending;
 	# Avoid synchronous RCON cvar reads here: every second spent scheduling costs
 	# the prestart window in which SourceMod will accept the requested swap.
 	# run_pending_team_balance() independently waits for a stable roster and
@@ -989,7 +992,7 @@ sub schedule_team_balance
 
 sub note_balance_roster_change
 {
-	my ($self, $now) = @_;
+	my ($self, $now, $player, $new_team) = @_;
 	$now = time() if !defined($now);
 	# Disqualify the current round if its roster changes after Round_Start.
 	$self->{ba_round_bias_eligible} = 0 if $self->{ba_round_bias_active};
@@ -998,6 +1001,21 @@ sub note_balance_roster_change
 	# the actual event time so already-settled churn is not mistaken for a new
 	# change when that delayed poll finally observes the updated roster.
 	$self->{ba_fill_roster_event_at} = $now;
+	# SourceMod discards queued requests on external roster churn. Replan in
+	# the original round-end window, rather than retaining a now-cancelled
+	# candidate until its pending acknowledgement expires. Our own expected
+	# team events must not cancel the other half of a score pair.
+	my $key = $player ? ($player->{is_bot}
+		? "bot:$player->{userid}" : "human:$player->{uniqueid}") : "";
+	my $pending = $self->{ba_pending_swaps}{$key};
+	my $expected_swap = $pending && defined($new_team)
+		&& $pending->{team} eq $new_team && $pending->{expires} > $now;
+	if (!$expected_swap && !$self->{ba_round_active}
+		&& keys %{$self->{ba_pending_swaps}}
+		&& $now < ($self->{ba_balance_deadline} || 0)) {
+		$self->{ba_balance_pending} = 1;
+		$self->{ba_balance_replan} = 1;
+	}
 	if ($self->{ba_balance_pending}) {
 		# Recheck after one second so a late but completed team selection can
 		# still be observed before the SourceMod prestart swap window closes.
@@ -1040,7 +1058,8 @@ sub run_pending_team_balance
 	}
 
 	$self->{ba_balance_pending} = 0;
-	$self->analyze_teams(1, 1, 1);
+	my $replan = delete $self->{ba_balance_replan};
+	$self->analyze_teams(1, 1, 1, $replan);
 }
 
 sub bot_fill_roster_is_changing
@@ -1452,6 +1471,29 @@ sub join_team_kd_threshold
 	return $self->{jtc_threshold_cached};
 }
 
+sub player_lifetime_kd
+{
+	my ($self, $player) = @_;
+	my $kills = $player->{total_kills} || 0;
+	my $deaths = $player->{lifetime_deaths} || 0;
+	return 0 if $kills !~ /^\d+$/ || $deaths !~ /^\d+$/;
+	return $kills / ($deaths > 0 ? $deaths : 1);
+}
+
+# Strong players help a trailing side even early in a map. Lifetime KD and
+# HLstats skill are already loaded by the daemon; map frags alone lose that
+# information. Prefer KD-qualified humans, then HLstats skill, lifetime KD,
+# and map frag difference. Userid breaks ties deterministically.
+sub compare_balance_strength
+{
+	my ($first, $second) = @_;
+	return $first->[11] <=> $second->[11]
+		|| $first->[2] <=> $second->[2]
+		|| $first->[10] <=> $second->[10]
+		|| $first->[6] <=> $second->[6]
+		|| $second->[8] <=> $first->[8];
+}
+
 sub get_join_team_policy
 {
 	my ($self, $player) = @_;
@@ -1468,13 +1510,7 @@ sub get_join_team_policy
 		return $no_policy;
 	}
 
-	my $kills = $player->{total_kills} || 0;
-	my $deaths = $player->{lifetime_deaths} || 0;
-	my $kd_locked = 0;
-	if ($kills =~ /^\d+$/ && $deaths =~ /^\d+$/) {
-		my $kd = $kills / ($deaths > 0 ? $deaths : 1);
-		$kd_locked = $kd >= $self->join_team_kd_threshold() ? 1 : 0;
-	}
+	my $kd_locked = $self->player_lifetime_kd($player) >= $self->join_team_kd_threshold() ? 1 : 0;
 
 	my ($ct_count, $ts_count, $reserved_ct_count, $reserved_ts_count) = (0, 0, 0, 0);
 	my ($ct_bot_count, $ts_bot_count) = (0, 0);
@@ -1512,7 +1548,10 @@ sub get_join_team_policy
 	my $score_ts_wins = $self->{ba_ts_wins} || 0;
 	my $score_lead = abs($score_ct_wins - $score_ts_wins);
 	my $score_losing_team = $score_ct_wins < $score_ts_wins ? 3 : 2;
-	if ($kd_locked && $score_lead > ($self->{balance_max_wins} || 0)) {
+	my $trailing_count_safe = $score_losing_team == 3
+		? $ct_count <= $ts_count : $ts_count <= $ct_count;
+	if ($kd_locked && $trailing_count_safe
+		&& $score_lead > ($self->{balance_max_wins} || 0)) {
 		# A high-KD player must not be able to choose the map's winning side
 		# while ATB is trying to close a meaningful lead.
 		$preferred_team = $score_losing_team;
@@ -1578,7 +1617,7 @@ sub debug_team_balance_status
 
 sub analyze_teams
 {
-	my ($self, $allow_alive, $use_live_team_counts, $atomic_round_end) = @_;
+	my ($self, $allow_alive, $use_live_team_counts, $atomic_round_end, $replan) = @_;
 
 	if ($::g_stdin != 0 || $self->{ba_enabled} == 0) {
 		return;
@@ -1606,12 +1645,14 @@ sub analyze_teams
 
 	my $server_id   = $self->{id};
 	my $bot_fill_mode = $use_live_team_counts ? 0 : $self->is_bot_fill_mode();
+	my $kd_threshold = $self->join_team_kd_threshold();
 	while (my($pl, $player) = each(%{$self->{srv_players}}) )
 	{
 		if ($player->{is_bot} && $self->{balance_ignore_bots}) {
 			next;
 		}
 
+		my $lifetime_kd = $self->player_lifetime_kd($player);
 		my @Player      = ( $player->{name},			#0
 							$player->{uniqueid},		#1
 							$player->{skill},   		#2
@@ -1622,6 +1663,8 @@ sub analyze_teams
 							$player->{is_dead},			#7
 							$player->{userid},			#8
 							$player->{is_bot},			#9
+							$lifetime_kd,				#10
+							(!$player->{is_bot} && $lifetime_kd >= $kd_threshold ? 1 : 0), #11
 							);
 		if ($Player[3] eq "TERRORIST") {
 			push(@{$ts_players[$ts_count]}, @Player);
@@ -1661,6 +1704,9 @@ sub analyze_teams
 			return;
 		}
 		$bot_fill_mode = $live_fill_mode;
+		# The live snapshot also clears SourceMod's old queued requests. Release
+		# their unacknowledged candidates before selecting a fresh plan.
+		$self->{ba_pending_swaps} = {};
 		# The SourceMod count includes fill bots that HLstats may intentionally
 		# ignore for gameplay statistics. Preserve unassigned human reservations.
 		$ct_count = $live_ct_count + $reserved_ct_count;
@@ -1693,7 +1739,7 @@ sub analyze_teams
 	my $ts_underperforming = $has_map_bias
 		? $ct_excess - $ts_excess > $max_score_lead
 		: $ts_wins + $max_score_lead < $ct_wins;
-	if ($self->{ba_last_swap} > 0) {
+	if ($self->{ba_last_swap} > 0 && !$replan) {
 		$self->{ba_last_swap}--;
 	}
 
@@ -1719,7 +1765,7 @@ sub analyze_teams
 			my @bots = $bot_fill_mode ? grep { $_->[9] } @ts_players : ();
 			@bots = sort { $a->[6] <=> $b->[6] } @bots;
 			my @humans = $bot_fill_mode ? grep { !$_->[9] } @ts_players : @ts_players;
-			@humans = sort { $b->[6] <=> $a->[6] } @humans;
+			@humans = sort { compare_balance_strength($b, $a) } @humans;
 			# Do not discard the first human when no fill bot is available.
 			@possible_players = (@bots, @humans); # prefer a fill bot before moving a strong human
 			$count_as_skill_balance = 1;
@@ -1742,7 +1788,7 @@ sub analyze_teams
 			my @bots = $bot_fill_mode ? grep { $_->[9] } @ct_players : ();
 			@bots = sort { $a->[6] <=> $b->[6] } @bots;
 			my @humans = $bot_fill_mode ? grep { !$_->[9] } @ct_players : @ct_players;
-			@humans = sort { $b->[6] <=> $a->[6] } @humans;
+			@humans = sort { compare_balance_strength($b, $a) } @humans;
 			# Do not discard the first human when no fill bot is available.
 			@possible_players = (@bots, @humans);
 			$count_as_skill_balance = 1;
@@ -1837,23 +1883,18 @@ sub analyze_teams
 
 	my $need_ct = 0;
 	my $need_ts = 0;
-	my $protected_score_leader = 0;
 	if ($ct_underperforming) {
 		$need_ct = $ct_count < $ts_count ? 0 : 1;
 		$need_ts = 1;
 
-		@ts_players = sort { $b->[6] <=> $a->[6]} @ts_players;  # best player
-		$protected_score_leader = 1 if @ts_players;
-		shift(@ts_players); # remove first best
-		@ct_players = sort { $a->[6] <=> $b->[6]} @ct_players;  # worst player
+		@ts_players = sort { compare_balance_strength($b, $a) } @ts_players;
+		@ct_players = sort { compare_balance_strength($a, $b) } @ct_players;
 	} elsif ($ts_underperforming) {
 		$need_ct = 1;
 		$need_ts = $ts_count < $ct_count ? 0 : 1;
 
-		@ts_players = sort { $a->[6] <=> $b->[6]} @ts_players;  # worst player
-		@ct_players = sort { $b->[6] <=> $a->[6]} @ct_players;  # best player
-		$protected_score_leader = 1 if @ct_players;
-		shift(@ct_players); # remove first best
+		@ts_players = sort { compare_balance_strength($a, $b) } @ts_players;
+		@ct_players = sort { compare_balance_strength($b, $a) } @ct_players;
 	}
 	my $score_trigger_met = $ct_underperforming || $ts_underperforming;
 	if ($atomic_round_end && ($ct_underperforming || $ts_underperforming)) {
@@ -1958,7 +1999,6 @@ sub analyze_teams
 		my $reason;
 		if ($score_trigger_met) {
 			my @blockers = sort keys %score_target_blockers;
-			push @blockers, "strongest player protected" if $protected_score_leader;
 			push @blockers, "no eligible pair" if !@blockers;
 			$reason = "no pair: " . join(", ", @blockers);
 		} else {
@@ -1998,7 +2038,6 @@ sub analyze_teams
 		my $reason;
 		if ($score_trigger_met) {
 			my @blockers = sort keys %score_target_blockers;
-			push @blockers, "strongest player protected" if $protected_score_leader;
 			push @blockers, "no eligible target" if !@blockers;
 			$reason = "no target: " . join(", ", @blockers);
 		} else {

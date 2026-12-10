@@ -961,7 +961,7 @@ sub doEvent_TeamSelection
 	if ($player)
 	{
 		$g_servers{$s_addr}->clear_join_team_reservation($player);
-		$g_servers{$s_addr}->note_balance_roster_change();
+		$g_servers{$s_addr}->note_balance_roster_change(undef, $player, $team);
 		if (($g_servers{$s_addr}->{ignore_bots} == 1) && ($player->{is_bot} == 1))
 		{
 			$player->set("team", $team);
